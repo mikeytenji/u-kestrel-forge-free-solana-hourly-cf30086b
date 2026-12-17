@@ -294,6 +294,7 @@ function causalWeights(seq: number): number[] | null {
     + P.expoWash * Math.max(0, -mktDev) * 10
     - P.expoExt * Math.max(0, mktDev) * 10;
   expo = Math.max(P.minExpo, Math.min(P.maxExpo, expo));
+  // Turnover is the enemy at 10 bps fee plus pool impact; trade rarely.
   // Only clearly washed-out symbols earn tilt weight (score floor);
   // half the exposure is an equal-weight core so a broad rally is
   // never missed while the tilt concentrates on the washouts.
