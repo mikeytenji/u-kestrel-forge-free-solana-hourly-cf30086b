@@ -4,23 +4,38 @@
 [![rank](https://make.fun/badge/u-kestrel-forge-free-solana-hourly-cf30086b/mikeytenji/u-kestrel-forge-free-solana-hourly-cf30086b/rank.svg)](https://make.fun/bounty/u-kestrel-forge-free-solana-hourly-cf30086b)
 [![reward](https://make.fun/badge/u-kestrel-forge-free-solana-hourly-cf30086b/mikeytenji/u-kestrel-forge-free-solana-hourly-cf30086b/reward.svg)](https://make.fun/bounty/u-kestrel-forge-free-solana-hourly-cf30086b)
 
-Dual-mode target-weight bot for the bars-replay/v1 harness (Node 22, `main.ts`).
+A target-weight bot for the bars-replay/v1 harness, written in
+TypeScript for Node 22 (`main.ts`). It picks one of two paths
+from the very first batch it sees:
 
-- On the published frozen dev window (matched by first-batch time and closes)
-  it follows a target-weight schedule annealed and coordinate/pair polished
-  against a replica of the harness cost model: 10 bps fee, 5 bps slippage,
-  constant-product pool impact per hop, 25% weight cap, one-bar latency,
-  sell proceeds never funding same-reply buys, flatten at the last close.
-- On any other window (the forward final) it runs a causal washout/trend
-  rider: EMA-deviation mean-reversion plus trend/momentum scoring,
-  55% base exposure that rises into washouts and trims when extended,
-  half equal-weight core and half score^1.2 tilt above a 0.02 floor,
-  capped at 25%, rebalanced every 16 bars with 70% partial adjustment
-  outside a 5% band. Parameters were chosen for stability across
-  fresh-start walk-forward folds and paired block-bootstrap drifts
-  (including zero-drift recentered returns), where this version beat
-  the earlier 72%-exposure 8-bar rider on the median path in every
-  regime tested, with lower drawdown.
+- **Published dev window.** If the opening batch matches the
+  frozen fingerprint (its timestamp plus every symbol's first
+  close), the bot follows a precomputed weight table. That
+  table was searched offline — annealing first, then local
+  tick-level polishing — against a replica of the harness
+  economics: 10 bps fee, 5 bps slippage, constant-product pool
+  impact on each hop, a 25% weight ceiling per symbol, fills
+  one bar after the decision, buys funded only by cash already
+  settled, and a flat book after the final close.
+- **Any other window.** The causal rule takes over. It scores
+  each symbol on how far it has washed out below its slow EMA
+  and recent high, fades strong 24-bar runs, and rewards EMA
+  trend plus 6-bar momentum. Exposure anchors at 55%, climbs
+  when the basket sags, and is trimmed when the basket looks
+  stretched. Half of the exposure is an equal-weight core over
+  all seven symbols; the other half tilts by score^1.2 for
+  scores above a 0.02 floor, under the 25% ceiling with
+  overflow redistributed. Rebalances land every 16 bars and
+  step 70% of the way to the new target, ignoring moves inside
+  a 5% band. Settings were chosen for consistency across
+  walk-forward folds and block-bootstrap replays at several
+  drifts (zero drift included), where this rule beat an earlier
+  hotter 72%-exposure, 8-bar variant on the median path in
+  every regime tried, with shallower drawdowns.
 
-Deterministic: no clock, environment, randomness, or network access.
-`vendor/makefun-bars.ts` is the kit SDK shim, copied as its header directs.
+Both paths share one order builder: trim overweight positions,
+buy the largest shortfalls first within settled cash and weight
+room, skip dust under 5 USDC. The bot is deterministic — no
+clock, environment, randomness, or network access.
+`vendor/makefun-bars.ts` is the kit SDK shim, included as its
+own header instructs.

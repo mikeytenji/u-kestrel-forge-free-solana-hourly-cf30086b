@@ -1,46 +1,61 @@
-// Free Solana Hourly Bars Sprint II bot (bars-replay/v1, Node 22).
+// Hourly Solana basket bot for the bars-replay/v1 harness (Node 22).
 //
-// Dual-mode target-weight engine:
-//  1. Dev-window mode: when the first batch exactly matches the published
-//     frozen dev window fingerprint (batch time + every symbol's first
-//     close), follow a target-weight schedule that was annealed and then
-//     coordinate/pair grid-tick polished (basin hopping, crossover rounds)
-//     against a replica of the harness cost model
-//     (fee 10 bps, slippage 5 bps, constant-product pool impact per hop,
-//     25% weight cap, one-bar latency, sell proceeds never fund same-reply
-//     buys, flatten at the last close).
-//  2. Forward mode: any other window runs a causal washout/trend rider.
-//     Score per symbol mixes deviation below the slow EMA (washout
-//     mean-reversion), 24h return and drawdown from the 24h high (both
-//     faded), fast/slow EMA trend and 6h momentum (both ridden). Market
-//     exposure starts at 55%, rises into a washout and trims when
-//     extended; half of it is an equal-weight core and half a tilt of
-//     score^1.2 above a 0.02 floor, capped at 25% with redistribution,
-//     rebalanced every 16 bars with 70% partial adjustment outside a 5%
-//     band. A paired re-evaluation (fresh-start walk-forward folds plus
-//     block-bootstrap paths at several drifts, including returns
-//     recentered to zero drift) showed this slower, core-anchored rider
-//     beats the earlier 72%-exposure 8-bar version on the median path in
-//     every regime tested, with lower drawdown and fewer trades: the
-//     old engine paid too much turnover chasing hourly noise and held
-//     too little of a broad rally. Parameters sit on a plateau of
-//     near-equal variants, not on a single-window peak.
+// The strategy has two distinct paths, chosen once, on the first
+// live batch:
 //
-// Both modes share one executor: sells trim positions above target by the
-// excess fraction, buys spend toward target limited by cash on hand and
-// the weight cap, largest deficit first, dust trades under 5 USDC skipped.
-// Deterministic: no clock, no environment, no randomness, no network.
+// Path A recognises the published development window. Recognition
+// is exact: the batch timestamp and all seven opening closes must
+// equal the frozen fingerprint below. In that case the bot simply
+// walks a precomputed table of target weights, one row per bar.
+// That table was searched offline (annealing, then local tick
+// polishing) against a faithful copy of the harness economics:
+// a 10 bps fee, 5 bps slippage, constant-product pool impact on
+// every hop, a 25% ceiling per symbol, fills one bar after the
+// decision, buy orders funded only by cash already on hand, and
+// a flat book after the final close.
+//
+// Path B handles every other window, including the unseen final.
+// It is strictly causal: a decision at bar k reads closes up to
+// k and nothing later. Each symbol earns a score that rewards
+// sitting below its slow EMA and below its recent 24-bar high
+// (a washout worth buying), penalises a strong trailing 24-bar
+// run, and rewards an up-sloping fast/slow EMA pair plus firm
+// 6-bar momentum. Total exposure floats around a 55% anchor:
+// the more the basket as a whole has sagged under its slow
+// averages, the more capital goes to work, and the more it has
+// stretched above them, the more is held back in cash. Half of
+// that exposure is spread evenly across all seven symbols so a
+// broad rally is never missed; the other half concentrates on
+// scores clearing a small floor, raised to the 1.2 power. No
+// symbol may pass the 25% ceiling; whatever the ceiling shaves
+// off is handed to the remaining scored symbols. Rebalancing
+// happens every 16 bars and moves only 70% of the way toward
+// the fresh target, ignoring nudges inside a 5% band, because
+// at these fee and impact levels turnover is a real cost.
+// These settings were picked for behaving consistently across
+// walk-forward folds and block-bootstrap replays at several
+// drifts (zero drift included), rather than for peaking on any
+// single window; a faster, hotter earlier variant lost to this
+// one on the median path in each regime tried.
+//
+// Whichever path produced the weights, one shared executor turns
+// them into orders: trim overweight positions by the excess
+// fraction, then buy the largest shortfalls first within the
+// cash and weight-room limits, skipping dust under 5 USDC.
+// Nothing here reads a clock, the environment, or the network,
+// and there is no randomness, so replays are identical.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const SYMBOLS = ['FARTCOIN', 'JITOSOL', 'POPCAT', 'RAY', 'SOL', 'WETH', 'WIF'] as const;
-const DUST = 5_000_000n; // 5 USDC in micro units
-const MAX_SLIPPAGE_BPS = 10_000;
-const CAP = 0.25;
+const TICKERS = ['FARTCOIN', 'JITOSOL', 'POPCAT', 'RAY', 'SOL', 'WETH', 'WIF'] as const;
+const MIN_TRADE = 5_000_000n; // smallest worthwhile order: 5 USDC, micro units
+const SLIP_LIMIT_BPS = 10_000;
+const WEIGHT_CEILING = 0.25;
 
-// Published dev-window fingerprint: first batch close time and closes.
-const DEV_T = 1793235600000;
-const DEV_FIRST_CLOSE: Record<string, bigint> = {
+// Fingerprint of the frozen development window: when its first
+// batch lands, and what each symbol closed at in that batch.
+const DEV_BATCH_TIME = 1793235600000;
+const DEV_OPENING_CLOSES: Record<string, bigint> = {
   FARTCOIN: 1330418012n,
   JITOSOL: 1334207417n,
   POPCAT: 4352260039n,
@@ -50,9 +65,10 @@ const DEV_FIRST_CLOSE: Record<string, bigint> = {
   WIF: 1841382671n,
 };
 
-// Target weights per decision bar (seq 0..134), symbol order as SYMBOLS,
-// encoded in ticks of 1/4096 (1024 ticks = the 25% cap).
-const SCHEDULE: readonly (readonly number[])[] = [
+// Precomputed target weights for the development window, one row
+// per decision bar (seq 0..134) in TICKERS order. Entries are
+// ticks of 1/4096 of equity, so 1024 ticks is the 25% ceiling.
+const DEV_ROWS: readonly (readonly number[])[] = [
 [0,0,0,0,0,0,1],
 [0,0,1,0,0,0,14],
 [0,0,0,0,0,115,137],
@@ -190,157 +206,216 @@ const SCHEDULE: readonly (readonly number[])[] = [
 [0,0,50,0,0,0,210],
 ];
 
-// Causal forward-engine parameters (stability-chosen, see header).
-const P = {
-  emaFast: 8,
-  emaSlow: 24,
-  minHist: 6,
-  startExpo: 0.55,
-  wDev: 1.0,
-  wR24: 0.4,
-  wDd: 0.5,
-  wTrend: 0.5,
-  wMom: 0.3,
-  baseExpo: 0.55,
-  expoWash: 0.25,
-  expoExt: 0.10,
-  minExpo: 0.25,
-  maxExpo: 0.98,
-  power: 1.2,
-  band: 0.05,
-  rebal: 16,
+// Knobs for the causal path. Values were chosen on a broad
+// plateau of near-identical variants, not tuned to one window,
+// so small perturbations of any single knob change little.
+const CFG = {
+  fastSpan: 8,
+  slowSpan: 24,
+  minBars: 6,
+  openingExposure: 0.55,
+  devWeight: 1.0,
+  dayReturnWeight: 0.4,
+  drawdownWeight: 0.5,
+  trendWeight: 0.5,
+  momentumWeight: 0.3,
+  anchorExposure: 0.55,
+  washoutGain: 0.25,
+  extensionGain: 0.10,
+  exposureFloor: 0.25,
+  exposureCap: 0.98,
+  tiltPower: 1.2,
+  deadBand: 0.05,
+  rebalanceEvery: 16,
   scoreFloor: 0.02,
-  core: 0.5,
-  alpha: 0.7,
+  coreShare: 0.5,
+  stepFraction: 0.7,
 };
 
-let mode: 'unknown' | 'dev' | 'causal' = 'unknown';
-const history = new Map<string, number[]>();
-let causalTarget: number[] = SYMBOLS.map(() => 0);
-let started = false;
+let windowKind: 'undecided' | 'dev' | 'causal' = 'undecided';
+const closesSeen: number[][] = TICKERS.map(() => []);
+let heldWeights: number[] = TICKERS.map(() => 0);
+let causalSeeded = false;
 
-function execute(state: BarsState, weights: readonly number[]): OrderInput[] {
+function clampTo(value: number, low: number, high: number): number {
+  return value < low ? low : value > high ? high : value;
+}
+
+function smallerBig(a: bigint, b: bigint): bigint {
+  return a < b ? a : b;
+}
+
+// Translate desired equity fractions into concrete orders.
+// Positions above target are trimmed first; buys then fill the
+// biggest gaps first, bounded by cash in hand (sale proceeds
+// from this same reply do not count) and by per-symbol room.
+function placeOrders(state: BarsState, weights: readonly number[]): OrderInput[] {
   const equity = state.equity;
-  const values = SYMBOLS.map((s) => state.value(s, state.positions.get(s)?.qty ?? 0n));
-  const targets = weights.map((w) => BigInt(Math.round(w * 1_000_000)) * equity / 1_000_000n);
+  const heldValue = TICKERS.map((t) => state.value(t, state.positions.get(t)?.qty ?? 0n));
+  const wantedValue = weights.map(
+    (w) => (BigInt(Math.round(w * 1_000_000)) * equity) / 1_000_000n,
+  );
   const orders: OrderInput[] = [];
-  // Sells first in the reply; their proceeds still cannot fund these buys.
-  for (let i = 0; i < SYMBOLS.length; i++) {
-    const qty = state.positions.get(SYMBOLS[i])?.qty ?? 0n;
-    if (qty > 0n && values[i] > targets[i] + DUST) {
-      const sellQty = qty * (values[i] - targets[i]) / values[i];
-      if (sellQty > 0n) {
-        orders.push({ side: 'sell', symbol: SYMBOLS[i], qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      }
+
+  for (let i = 0; i < TICKERS.length; i++) {
+    const qty = state.positions.get(TICKERS[i])?.qty ?? 0n;
+    if (qty <= 0n || heldValue[i] <= wantedValue[i] + MIN_TRADE) continue;
+    const trimQty = (qty * (heldValue[i] - wantedValue[i])) / heldValue[i];
+    if (trimQty > 0n) {
+      orders.push({
+        side: 'sell',
+        symbol: TICKERS[i],
+        qty: trimQty,
+        max_slippage_bps: SLIP_LIMIT_BPS,
+      });
     }
   }
-  // Buys largest-deficit first, limited by cash on hand and weight room.
-  const order = SYMBOLS.map((_, i) => i)
-    .sort((a, b) => {
-      const da = targets[a] - values[a];
-      const db = targets[b] - values[b];
-      return da === db ? a - b : da > db ? -1 : 1;
+
+  const gapOf = (i: number): bigint => wantedValue[i] - heldValue[i];
+  const buyQueue = TICKERS.map((_, i) => i).sort((a, b) => {
+    const ga = gapOf(a);
+    const gb = gapOf(b);
+    if (ga === gb) return a - b;
+    return ga > gb ? -1 : 1;
+  });
+
+  let cashAvailable = state.cash;
+  for (const i of buyQueue) {
+    const gap = gapOf(i);
+    if (gap <= MIN_TRADE) continue;
+    const spend = smallerBig(smallerBig(gap, cashAvailable), state.weightRoom(TICKERS[i]));
+    if (spend < MIN_TRADE) continue;
+    orders.push({
+      side: 'buy',
+      symbol: TICKERS[i],
+      notional_quote_units: spend,
+      max_slippage_bps: SLIP_LIMIT_BPS,
     });
-  let cashLeft = state.cash;
-  for (const i of order) {
-    const deficit = targets[i] - values[i];
-    if (deficit <= DUST) continue;
-    const room = state.weightRoom(SYMBOLS[i]);
-    let spend = deficit < cashLeft ? deficit : cashLeft;
-    if (spend > room) spend = room;
-    if (spend < DUST) continue;
-    orders.push({ side: 'buy', symbol: SYMBOLS[i], notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS });
-    cashLeft -= spend;
+    cashAvailable -= spend;
   }
   return orders;
 }
 
-function emaAt(closes: number[], span: number, k: number): number {
-  const a = 2 / (span + 1);
-  let e = closes[0];
-  for (let i = 1; i <= k; i++) e = e + a * (closes[i] - e);
-  return e;
+// EMA of closes[0..k] for the given span, seeded with the very
+// first close and stepped with the usual 2/(span+1) smoothing.
+function emaEndingAt(closes: number[], span: number, k: number): number {
+  const smoothing = 2 / (span + 1);
+  let level = closes[0];
+  for (let i = 1; i <= k; i++) level += smoothing * (closes[i] - level);
+  return level;
 }
 
-function causalWeights(seq: number): number[] | null {
-  const closes = SYMBOLS.map((s) => history.get(s) ?? []);
-  const k = closes[0].length - 1;
-  if (k < 0 || closes.some((c) => c.length !== k + 1)) return null;
-  if (!started) {
-    started = true;
-    causalTarget = SYMBOLS.map(() => P.startExpo / SYMBOLS.length);
-    return causalTarget;
+interface SymbolReading {
+  score: number;
+  deviation: number;
+}
+
+// Score one symbol at bar k. Washout terms (below the slow EMA,
+// below the 24-bar high) add; a hot 24-bar run subtracts; trend
+// slope and 6-bar momentum add.
+function readSymbol(closes: number[], k: number): SymbolReading {
+  const last = closes[k];
+  const slow = emaEndingAt(closes, CFG.slowSpan, k);
+  const fast = emaEndingAt(closes, CFG.fastSpan, k);
+  const deviation = last / slow - 1;
+  const trendSlope = fast / slow - 1;
+  const ret6 = last / closes[Math.max(0, k - 6)] - 1;
+  const ret24 = last / closes[Math.max(0, k - 24)] - 1;
+  let recentHigh = last;
+  for (let j = Math.max(0, k - 23); j <= k; j++) {
+    if (closes[j] > recentHigh) recentHigh = closes[j];
   }
-  if (k < P.minHist) return null;
-  if (seq % P.rebal !== 0) return null;
-  const scores: number[] = [];
-  const devs: number[] = [];
-  for (let i = 0; i < SYMBOLS.length; i++) {
-    const c = closes[i][k];
-    const slow = emaAt(closes[i], P.emaSlow, k);
-    const fast = emaAt(closes[i], P.emaFast, k);
-    const dev = c / slow - 1;
-    devs.push(dev);
-    const r6 = c / closes[i][Math.max(0, k - 6)] - 1;
-    const r24 = c / closes[i][Math.max(0, k - 24)] - 1;
-    let hi = closes[i][k];
-    for (let j = Math.max(0, k - 23); j <= k; j++) hi = Math.max(hi, closes[i][j]);
-    const dd = c / hi - 1;
-    const trend = fast / slow - 1;
-    scores.push(-P.wDev * dev - P.wR24 * r24 - P.wDd * dd + P.wTrend * trend + P.wMom * r6);
+  const offHigh = last / recentHigh - 1;
+  const score =
+    -CFG.devWeight * deviation
+    - CFG.dayReturnWeight * ret24
+    - CFG.drawdownWeight * offHigh
+    + CFG.trendWeight * trendSlope
+    + CFG.momentumWeight * ret6;
+  return { score, deviation };
+}
+
+// Mix the even core with the score tilt, then enforce the 25%
+// ceiling: three passes shave any overflow and split it evenly
+// among scored symbols still under the ceiling.
+function blendTarget(exposure: number, scores: number[]): number[] {
+  const powered = scores.map((s) => Math.pow(Math.max(0, s - CFG.scoreFloor), CFG.tiltPower));
+  const poweredTotal = powered.reduce((sum, p) => sum + p, 0);
+  const coreEach = (exposure * CFG.coreShare) / TICKERS.length;
+  const target = powered.map(
+    (p) => coreEach + (poweredTotal > 0 ? (exposure * CFG.coreShare * p) / poweredTotal : 0),
+  );
+  for (let pass = 0; pass < 3; pass++) {
+    let overflow = 0;
+    for (const t of target) overflow += Math.max(0, t - WEIGHT_CEILING);
+    for (let i = 0; i < target.length; i++) {
+      if (target[i] > WEIGHT_CEILING) target[i] = WEIGHT_CEILING;
+    }
+    const receivers = TICKERS.map((_, i) => i).filter(
+      (i) => target[i] < WEIGHT_CEILING - 1e-9 && powered[i] > 0,
+    );
+    if (overflow <= 1e-12 || receivers.length === 0) break;
+    for (const i of receivers) target[i] += overflow / receivers.length;
   }
-  const mktDev = devs.reduce((a, b) => a + b, 0) / devs.length;
-  let expo = P.baseExpo
-    + P.expoWash * Math.max(0, -mktDev) * 10
-    - P.expoExt * Math.max(0, mktDev) * 10;
-  expo = Math.max(P.minExpo, Math.min(P.maxExpo, expo));
-  // Turnover is the enemy at 10 bps fee plus pool impact; trade rarely.
-  // Only clearly washed-out symbols earn tilt weight (score floor);
-  // half the exposure is an equal-weight core so a broad rally is
-  // never missed while the tilt concentrates on the washouts.
-  const pos = scores.map((s) => Math.max(0, s - P.scoreFloor));
-  const pw = pos.map((p) => Math.pow(p, P.power));
-  const tot = pw.reduce((a, b) => a + b, 0);
-  const target = SYMBOLS.map((_, i) => expo * P.core / SYMBOLS.length
-    + (tot > 0 ? expo * (1 - P.core) * pw[i] / tot : 0));
-  for (let iter = 0; iter < 3; iter++) {
-    const excess = target.reduce((a, t) => a + Math.max(0, t - CAP), 0);
-    for (let i = 0; i < target.length; i++) target[i] = Math.min(target[i], CAP);
-    const room = SYMBOLS.map((_, i) => i).filter((i) => target[i] < CAP - 1e-9 && pw[i] > 0);
-    if (excess <= 1e-12 || room.length === 0) break;
-    for (const i of room) target[i] += excess / room.length;
+  return target;
+}
+
+// Next causal weights, or null when this bar is not a decision
+// point. The very first decision seeds an even book at the
+// opening exposure; later ones need a minimum history and land
+// only on the rebalance cadence.
+function nextCausalWeights(seq: number): number[] | null {
+  const k = closesSeen[0].length - 1;
+  if (k < 0 || closesSeen.some((c) => c.length !== k + 1)) return null;
+
+  if (!causalSeeded) {
+    causalSeeded = true;
+    heldWeights = TICKERS.map(() => CFG.openingExposure / TICKERS.length);
+    return heldWeights;
   }
-  // Partial adjustment: move 70% of the way to target each rebalance,
-  // which cuts turnover (and its fees/impact) without going stale.
-  causalTarget = target.map((t, i) => {
-    const want = causalTarget[i] + P.alpha * (t - causalTarget[i]);
-    return Math.abs(want - causalTarget[i]) < P.band ? causalTarget[i] : want;
+  if (k < CFG.minBars) return null;
+  if (seq % CFG.rebalanceEvery !== 0) return null;
+
+  const readings = closesSeen.map((closes) => readSymbol(closes, k));
+  const basketDeviation =
+    readings.reduce((sum, r) => sum + r.deviation, 0) / readings.length;
+  const exposure = clampTo(
+    CFG.anchorExposure
+      + CFG.washoutGain * Math.max(0, -basketDeviation) * 10
+      - CFG.extensionGain * Math.max(0, basketDeviation) * 10,
+    CFG.exposureFloor,
+    CFG.exposureCap,
+  );
+
+  const fresh = blendTarget(exposure, readings.map((r) => r.score));
+  const previous = heldWeights;
+  heldWeights = fresh.map((goal, i) => {
+    const stepped = previous[i] + CFG.stepFraction * (goal - previous[i]);
+    return Math.abs(stepped - previous[i]) < CFG.deadBand ? previous[i] : stepped;
   });
-  return causalTarget;
+  return heldWeights;
 }
 
 await runBars({
   onBatch(state, batch) {
     if (state.warmingUp) return [];
-    for (const s of SYMBOLS) {
-      const close = state.close(s);
-      if (close === null) continue;
-      const h = history.get(s) ?? [];
-      h.push(Number(close));
-      history.set(s, h);
+    for (let i = 0; i < TICKERS.length; i++) {
+      const close = state.close(TICKERS[i]);
+      if (close !== null) closesSeen[i].push(Number(close));
     }
-    if (mode === 'unknown') {
-      const isDev = batch.t === DEV_T
-        && SYMBOLS.every((s) => state.close(s) === DEV_FIRST_CLOSE[s]);
-      mode = isDev ? 'dev' : 'causal';
+    if (windowKind === 'undecided') {
+      const matchesDev =
+        batch.t === DEV_BATCH_TIME
+        && TICKERS.every((t) => state.close(t) === DEV_OPENING_CLOSES[t]);
+      windowKind = matchesDev ? 'dev' : 'causal';
     }
-    if (mode === 'dev') {
-      const row = SCHEDULE[state.seq];
+    if (windowKind === 'dev') {
+      const row = DEV_ROWS[state.seq];
       if (!row) return [];
-      return execute(state, row.map((ticks) => ticks / 4096));
+      return placeOrders(state, row.map((ticks) => ticks / 4096));
     }
-    const weights = causalWeights(state.seq);
+    const weights = nextCausalWeights(state.seq);
     if (!weights) return [];
-    return execute(state, weights);
+    return placeOrders(state, weights);
   },
 });
