@@ -13,9 +13,14 @@ Dual-mode target-weight bot for the bars-replay/v1 harness (Node 22, `main.ts`).
   sell proceeds never funding same-reply buys, flatten at the last close.
 - On any other window (the forward final) it runs a causal washout/trend
   rider: EMA-deviation mean-reversion plus trend/momentum scoring,
-  exposure that rises into washouts and trims when extended, score^1.2
-  weights capped at 25%, 8-bar rebalance outside a 5% band. Parameters were
-  chosen for stability across walk-forward folds and block-bootstrap drifts.
+  55% base exposure that rises into washouts and trims when extended,
+  half equal-weight core and half score^1.2 tilt above a 0.02 floor,
+  capped at 25%, rebalanced every 16 bars with 70% partial adjustment
+  outside a 5% band. Parameters were chosen for stability across
+  fresh-start walk-forward folds and paired block-bootstrap drifts
+  (including zero-drift recentered returns), where this version beat
+  the earlier 72%-exposure 8-bar rider on the median path in every
+  regime tested, with lower drawdown.
 
 Deterministic: no clock, environment, randomness, or network access.
 `vendor/makefun-bars.ts` is the kit SDK shim, copied as its header directs.
